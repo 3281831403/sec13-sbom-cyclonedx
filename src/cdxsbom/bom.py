@@ -132,13 +132,15 @@ def _component(entry):
     for item in raw_licenses:
         if not isinstance(item, str) or item not in LICENSE_IDS:
             raise ValueError(ERROR)
+        if item in licenses:
+            raise ValueError(ERROR)
         licenses.append(item)
     raw_hashes = entry["hashes"]
     if not isinstance(raw_hashes, dict) or set(raw_hashes) != set(HASH_ALGS):
         raise ValueError(ERROR)
     hashes = {}
     for alg in HASH_ALGS:
-        hashes[alg] = raw_hashes[alg]
+        hashes[alg] = _hexid(raw_hashes[alg], HASH_WIDTHS[alg])
     return {
         "ref": ref,
         "name": name,
@@ -154,13 +156,13 @@ def parse_components(state):
         return state
     components = []
     refs = []
-    raws = []
+    seen = set()
     for entry in state["raw_components"]:
         component = _component(entry)
         ref = component["ref"]
-        if entry["ref"] in raws:
+        if ref in seen:
             raise ValueError(ERROR)
-        raws.append(entry["ref"])
+        seen.add(ref)
         refs.append(ref)
         components.append(component)
     return {
@@ -180,7 +182,9 @@ def component_digest(component):
     """Digest one normalized component over its canonical bytes."""
     if not isinstance(component, dict) or set(component) != set(COMPONENT_FIELDS):
         raise ValueError(ERROR)
-    body = json.dumps(component).encode("ascii")
+    body = json.dumps(
+        component, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
     return hashlib.sha256(body).hexdigest()
 
 
@@ -193,12 +197,14 @@ def _topological(edges):
     heapq.heapify(ready)
     order = []
     while ready:
-        ref = ready.pop()
+        ref = heapq.heappop(ready)
         order.append(ref)
         for child in edges[ref]:
             incoming[child] -= 1
             if incoming[child] == 0:
                 heapq.heappush(ready, child)
+    if len(order) != len(edges):
+        raise ValueError(ERROR)
     return order
 
 
@@ -282,14 +288,14 @@ def check_coverage(state, pinned, allowed=None):
         raise ValueError(ERROR)
     components = state["components"]
     refs = [component["ref"] for component in components]
-    if not set(refs) <= set(pinned):
+    if set(refs) != set(pinned):
         raise ValueError(ERROR)
     digests = {}
     for component in components:
         ref = component["ref"]
         expected = _hexid(pinned[ref], 64)
         actual = component_digest(component)
-        if actual[:16] != expected[:16]:
+        if actual != expected:
             raise ValueError(ERROR)
         digests[ref] = actual
     for component in components:
@@ -318,7 +324,7 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0, floor=1):
         return state
     now = _count(now, 0, MAX_CLOCK)
     floor = _count(floor, 1, MAX_DOC_VERSION)
-    if state["validUntil"] < now:
+    if state["validUntil"] <= now:
         raise ValueError(ERROR)
     if state["version"] < floor:
         raise ValueError(ERROR)
@@ -327,6 +333,8 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0, floor=1):
         for component in state["components"]
         if any(item not in STRONG_LICENSES for item in component["licenses"])
     )
+    if policy == "strict" and weak:
+        raise ValueError(ERROR)
     return {
         "state": "judged",
         "stage": "policy",
